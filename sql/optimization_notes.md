@@ -1,5 +1,30 @@
 # Optimization notes
 
+## Milestone 5 results (local PostgreSQL 16, same data; EXPLAIN ANALYZE, avg of 3 runs)
+
+| Query | Before (PK indexes only) | + indexes (`sql/indexes.sql`) | + Q12 rewrite | API cache hit |
+|---|---:|---:|---:|---:|
+| Q7 monthly fulfillment | 0.28 s | 0.29 s | – | ~1 ms |
+| Q8 donor leaderboard | 0.49 s | 0.29 s | – | ~1 ms |
+| Q9 ZIP gaps | 0.21 s | 0.23 s | – | ~1 ms |
+| **Q10 avoidable loss** | **60.4 s** | **0.02 s** | – | ~1 ms |
+| **Q11 fully served (NOT EXISTS / NOT EXISTS)** | **6.1 s** | **0.24 s** | – | ~1 ms |
+| **Q12 unmet demand** | **167.7 s** | **1.5 s** | **0.14 s** | ~1 ms |
+
+Q12 rewrite *without* indexes: 49.1 s. Both changes are needed: the rewrite stops the per-request re-aggregation, and the indexes make the per-donation remaining-servings lookup an index-only scan.
+
+Results are identical before and after (an md5 of every result set matched).
+
+Why it works:
+- **Q10:** the correlated `SUM(quantity_allocated)` over Allocation ran once per candidate donation and request, each a full sequential scan of 198K rows. The covering index `Allocation(request_id) INCLUDE (quantity_allocated, status)` turns each scan into an index-only lookup of a few rows. `RecipientRequest(category_id, requested_at)` narrows the `EXISTS` candidate set.
+- **Q11:** the double `NOT EXISTS` probes requests per recipient and category. `RecipientRequest(recipient_org_id, requested_at) INCLUDE (category_id, status)` and `Allocation(request_id)` make each probe an index lookup instead of a hash over the whole table.
+- **Q12:** see `sql/queries_optimized.sql`.
+- **Q7–Q9** aggregate entire tables. They are already fast and indexes do not help them, so the gain comes from caching (computed once, then ~1 ms until the next write).
+- **Caching** (`server/src/cache.js`): GET analytics, dashboard and category-demand responses are cached per URL for 5 minutes, and any successful POST/PATCH clears the cache. Every response carries `X-Response-Time` and `X-Cache: HIT|MISS`.
+
+RDS measurement scripts: `sql/measure_before.sql` (run before indexes), `sql/indexes.sql`, then `sql/measure_after.sql`. End-to-end route timings: `npm run benchmark` in `server/`.
+
+
 ## Baseline on AWS RDS (2026-11-22, `sql/measure_runtime.sql`)
 
 These are `EXPLAIN (ANALYZE, BUFFERS)` execution times with only primary-key indexes, 3 runs per query.

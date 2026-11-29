@@ -4,13 +4,14 @@ const db = require('../db');
 const Q = require('../queries');
 const config = require('../config');
 const { wrap, int, month, bad } = require('../http');
+const { cached } = require('../cache');
 
 const dashboard = express.Router();
 const categories = express.Router();
 const analytics = express.Router();
 
 // GET /dashboard/kpis  (Q5) - headline numbers
-dashboard.get('/kpis', wrap(async (req, res) => {
+dashboard.get('/kpis', cached, wrap(async (req, res) => {
   const [kpis] = await db.query(Q.Q5_KPIS);
   res.json({ data: kpis, meta: { as_of: config.now() } });
 }));
@@ -21,7 +22,7 @@ categories.get('/', wrap(async (req, res) => {
 }));
 
 // GET /categories/demand  (Q6) - requests per category over the last N days
-categories.get('/demand', wrap(async (req, res) => {
+categories.get('/demand', cached, wrap(async (req, res) => {
   const days = int(req.query.days, 'days', { def: 30, min: 1, max: 730 });
   const now = config.now();
   const rows = await db.query(Q.Q6_CATEGORY_DEMAND, [now, days]);
@@ -29,7 +30,7 @@ categories.get('/demand', wrap(async (req, res) => {
 }));
 
 // GET /analytics/monthly-fulfillment  (Q7)
-analytics.get('/monthly-fulfillment', wrap(async (req, res) => {
+analytics.get('/monthly-fulfillment', cached, wrap(async (req, res) => {
   const categoryId = int(req.query.category_id, 'category_id', { min: 1 });
   const from = month(req.query.from, 'from', { def: '2025-01-01' });
   const to = month(req.query.to, 'to', { def: `${config.now().slice(0, 7)}-01` });
@@ -39,7 +40,7 @@ analytics.get('/monthly-fulfillment', wrap(async (req, res) => {
 }));
 
 // GET /analytics/donor-leaderboard  (Q8)
-analytics.get('/donor-leaderboard', wrap(async (req, res) => {
+analytics.get('/donor-leaderboard', cached, wrap(async (req, res) => {
   const minDonations = int(req.query.min_donations, 'min_donations', { def: 20, min: 1 });
   const limit = int(req.query.limit, 'limit', { def: 25, min: 1, max: 500 });
   const rows = await db.query(Q.Q8_DONOR_LEADERBOARD, [minDonations, limit]);
@@ -47,13 +48,13 @@ analytics.get('/donor-leaderboard', wrap(async (req, res) => {
 }));
 
 // GET /analytics/zip-gaps  (Q9)
-analytics.get('/zip-gaps', wrap(async (req, res) => {
+analytics.get('/zip-gaps', cached, wrap(async (req, res) => {
   const limit = int(req.query.limit, 'limit', { def: 50, min: 1, max: 100 });
   res.json({ data: await db.query(Q.Q9_ZIP_GAPS, [limit]), meta: { limit } });
 }));
 
 // GET /analytics/avoidable-loss  (Q10) - long-running before optimization
-analytics.get('/avoidable-loss', wrap(async (req, res) => {
+analytics.get('/avoidable-loss', cached, wrap(async (req, res) => {
   const days = int(req.query.days, 'days', { def: 14, min: 1, max: 90 });
   const limit = int(req.query.limit, 'limit', { def: 25, min: 1, max: 200 });
   const now = config.now();
@@ -62,7 +63,7 @@ analytics.get('/avoidable-loss', wrap(async (req, res) => {
 }));
 
 // GET /analytics/fully-served-recipients  (Q11)
-analytics.get('/fully-served-recipients', wrap(async (req, res) => {
+analytics.get('/fully-served-recipients', cached, wrap(async (req, res) => {
   const days = int(req.query.days, 'days', { def: 180, min: 1, max: 730 });
   const now = config.now();
   const rows = await db.query(Q.Q11_FULLY_SERVED, [now, days]);
@@ -70,7 +71,7 @@ analytics.get('/fully-served-recipients', wrap(async (req, res) => {
 }));
 
 // GET /analytics/unmet-demand  (Q12) - long-running before optimization
-analytics.get('/unmet-demand', wrap(async (req, res) => {
+analytics.get('/unmet-demand', cached, wrap(async (req, res) => {
   const days = int(req.query.days, 'days', { def: 14, min: 1, max: 90 });
   const now = config.now();
   const rows = await db.query(Q.Q12_UNMET_DEMAND, [now, days]);

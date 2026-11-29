@@ -4,17 +4,39 @@ const cors = require('cors');
 const db = require('./db');
 const config = require('./config');
 const { ApiError } = require('./http');
+const cache = require('./cache');
 const { dashboard, categories, analytics } = require('./routes/analytics');
 
 const app = express();
-app.use(cors());
+app.use(cors({ exposedHeaders: ['X-Cache', 'X-Response-Time'] }));
 app.use(express.json());
+
+// Every JSON response reports how long the server took (milliseconds).
+app.use((req, res, next) => {
+  const t0 = process.hrtime.bigint();
+  const send = res.json.bind(res);
+  res.json = (body) => {
+    res.set('X-Response-Time', (Number(process.hrtime.bigint() - t0) / 1e6).toFixed(1));
+    return send(body);
+  };
+  next();
+});
+app.use(cache.invalidateOnWrite);
 
 // ---------- Interactive API docs (Swagger UI, like FastAPI's /docs) ----------
 const openapi = require('./openapi')('/');
 app.get('/openapi.json', (req, res) => res.json(openapi));
 
-const SWAGGER_UI = 'https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14';
+// Swagger UI assets: served from the local swagger-ui-dist package (works offline and
+// behind firewalls that block CDNs); falls back to a CDN only if the package is missing.
+let SWAGGER_UI = 'https://unpkg.com/swagger-ui-dist@5.17.14';
+try {
+  const swaggerDir = require('swagger-ui-dist').getAbsoluteFSPath();
+  app.use('/docs-assets', express.static(swaggerDir, { index: false }));
+  SWAGGER_UI = '/docs-assets';
+} catch (e) {
+  console.warn('swagger-ui-dist not installed (run npm install); /docs will load Swagger UI from a CDN');
+}
 const docsPage = `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -51,6 +73,7 @@ app.get('/', (req, res) => {
     as_of: config.now(),
     routes: [
       'GET    /health',
+      'POST   /cache/clear',
       'GET    /organizations?role=&status=&zip=&search=&page=&page_size=      (Q1)',
       'GET    /organizations/:id',
       'GET    /organizations/:id/donation-summary                              (Q3)',
@@ -77,10 +100,17 @@ app.get('/', (req, res) => {
 app.get('/health', async (req, res) => {
   try {
     const [row] = await db.query('SELECT COUNT(*) AS organizations FROM Organization');
-    res.json({ status: 'ok', database: 'connected', organizations: row.organizations, as_of: config.now() });
+    res.json({ status: 'ok', database: 'connected', organizations: row.organizations,
+      as_of: config.now(), cache: cache.info() });
   } catch (err) {
     res.status(503).json({ status: 'error', database: 'unreachable', message: err.message });
   }
+});
+
+// POST /cache/clear  (auxiliary) - empty the response cache (used to demo cold vs cached timings)
+app.post('/cache/clear', (req, res) => {
+  cache.clear();
+  res.json({ data: cache.info() });
 });
 
 app.use('/organizations', require('./routes/organizations'));

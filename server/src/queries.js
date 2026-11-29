@@ -300,17 +300,17 @@ ORDER BY categories_requested DESC, servings_received DESC NULLS LAST, o.organiz
 // ---------------------------------------------------------------------------
 // Q12. Structurally unmet demand                   GET /analytics/unmet-demand
 // $1 now  $2 days
+// OPTIMIZED (Milestone 5). The Milestone 3 version (sql/queries.sql) used a
+// single-use CTE inside a correlated subquery; PostgreSQL inlined it and
+// re-aggregated all donations and allocations once per request (~3 min on RDS).
+// This version: (1) computes each donation's remaining servings ONCE
+// (MATERIALIZED), (2) keeps only donations whose pickup window can still overlap
+// a request in the window (pickup_deadline >= now - days; implied by the join
+// condition, so results are identical), (3) replaces the correlated subquery
+// with a LEFT JOIN + GROUP BY. Uses ix_alloc_donation and ix_don_category_window.
 // ---------------------------------------------------------------------------
 const Q12_UNMET_DEMAND = `
-WITH donation_remaining AS (
-    SELECT d.donation_id, d.category_id, d.donated_at, d.pickup_deadline,
-           d.quantity - COALESCE(SUM(a.quantity_allocated)
-                                 FILTER (WHERE a.status <> 'cancelled'), 0) AS remaining
-    FROM FoodDonation d
-    LEFT JOIN Allocation a ON a.donation_id = d.donation_id
-    WHERE d.status <> 'cancelled'
-    GROUP BY d.donation_id, d.category_id, d.donated_at, d.pickup_deadline, d.quantity
-), request_outstanding AS (
+WITH request_outstanding AS (
     SELECT r.request_id, r.recipient_org_id, r.category_id, r.requested_at, r.needed_by,
            r.requested_quantity - COALESCE(SUM(a.quantity_allocated)
                                            FILTER (WHERE a.status <> 'cancelled'), 0) AS outstanding
@@ -320,25 +320,35 @@ WITH donation_remaining AS (
       AND r.requested_at >= $1::timestamp - make_interval(days => $2::int)
     GROUP BY r.request_id, r.recipient_org_id, r.category_id, r.requested_at, r.needed_by,
              r.requested_quantity
+), donation_remaining AS MATERIALIZED (
+    SELECT d.donation_id, d.category_id, d.donated_at, d.pickup_deadline,
+           d.quantity - COALESCE((SELECT SUM(a.quantity_allocated)
+                                  FROM Allocation a
+                                  WHERE a.donation_id = d.donation_id
+                                    AND a.status <> 'cancelled'), 0) AS remaining
+    FROM FoodDonation d
+    WHERE d.status <> 'cancelled'
+      AND d.pickup_deadline >= $1::timestamp - make_interval(days => $2::int)
+), request_supply AS (
+    SELECT q.request_id, q.recipient_org_id, q.category_id, q.outstanding,
+           COALESCE(SUM(dr.remaining), 0) AS compatible_supply
+    FROM request_outstanding q
+    LEFT JOIN donation_remaining dr
+           ON dr.category_id = q.category_id
+          AND dr.donated_at <= q.needed_by
+          AND dr.pickup_deadline >= q.requested_at
+    WHERE q.outstanding > 0
+    GROUP BY q.request_id, q.recipient_org_id, q.category_id, q.outstanding
 )
 SELECT c.category_id, c.category_name,
        COUNT(*)                                    AS unmeetable_requests,
-       COUNT(DISTINCT ro.recipient_org_id)          AS recipients_affected,
-       SUM(ro.outstanding - ro.compatible_supply)   AS total_shortfall_servings
-FROM (
-    SELECT q.*,
-           (SELECT COALESCE(SUM(dr.remaining), 0)
-            FROM donation_remaining dr
-            WHERE dr.category_id = q.category_id
-              AND dr.donated_at <= q.needed_by
-              AND dr.pickup_deadline >= q.requested_at) AS compatible_supply
-    FROM request_outstanding q
-    WHERE q.outstanding > 0
-) ro
-JOIN FoodCategory c ON c.category_id = ro.category_id
-WHERE ro.outstanding > ro.compatible_supply
+       COUNT(DISTINCT rs.recipient_org_id)          AS recipients_affected,
+       SUM(rs.outstanding - rs.compatible_supply)   AS total_shortfall_servings
+FROM request_supply rs
+JOIN FoodCategory c ON c.category_id = rs.category_id
+WHERE rs.outstanding > rs.compatible_supply
 GROUP BY c.category_id, c.category_name
-HAVING SUM(ro.outstanding - ro.compatible_supply) > 0
+HAVING SUM(rs.outstanding - rs.compatible_supply) > 0
 ORDER BY total_shortfall_servings DESC`;
 
 // ===========================================================================
